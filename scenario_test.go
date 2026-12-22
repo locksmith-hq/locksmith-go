@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	locksmith "github.com/locksmith-hq/locksmith-sdks/go"
-	"github.com/locksmith-hq/locksmith-sdks/go/management"
+	locksmith "github.com/locksmith-hq/locksmith-go"
+	"github.com/locksmith-hq/locksmith-go/management"
 )
 
-const fixturesDir = "../fixtures"
+const fixturesDir = "fixtures"
 
 // canary holds the values from fixtures/canary.json. The tests feed them to the SDK as inputs
 // (enrollment secret, OIDC token, person token) and the mock server returns the others.
@@ -37,7 +37,7 @@ func loadCanary(t *testing.T) canary {
 	if err := json.Unmarshal(data, &c); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"enrollment_secret", "agent_token", "agent_token_2", "person_token", "oidc_token", "aws_secret", "aws_session"} {
+	for _, k := range []string{"enrollment_secret", "agent_token", "agent_token_2", "person_token", "oidc_token", "aws_secret", "aws_session", "kms_plaintext", "kms_data_key"} {
 		if c.Values[k] == "" {
 			t.Fatalf("canary.json has no %s", k)
 		}
@@ -211,22 +211,16 @@ var flows = map[string]func(e *env){
 	},
 	"agent-token-refresh": func(e *env) {
 		c := e.enrolledAgent()
-		// The first exchange returns a token whose expires_at is in the past.
-		first, err := c.AccessToken(e.ctx)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		if first != e.canary.Values["agent_token"] {
-			e.t.Fatal("first exchange did not return the first token")
-		}
-		// So the next call exchanges again before calling the gateway.
-		grants, err := c.ListGrants(e.ctx)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		e.see(grants, c)
-		if len(grants.Grants) != 0 {
-			e.t.Fatalf("grants = %+v", grants)
+		// The first token lives 30 seconds: the first call uses it, the second exchanges again.
+		for range 2 {
+			grants, err := c.ListGrants(e.ctx)
+			if err != nil {
+				e.t.Fatal(err)
+			}
+			e.see(grants, c)
+			if len(grants.Grants) != 0 {
+				e.t.Fatalf("grants = %+v", grants)
+			}
 		}
 	},
 	"aws-credentials": func(e *env) {
@@ -321,8 +315,7 @@ var flows = map[string]func(e *env){
 			SecretID: mustUUID(e.t, "0190d8a4-0000-7000-8000-000000000001"),
 			Version:  3,
 			Method:   "GET",
-			URL:      "https://files.example.com/blob",
-			Body:     []byte{0x00, 0xff, 0xfe},
+			URL:      "https://api.openai.com/v1/files/file-1/content",
 		})
 		if err != nil {
 			e.t.Fatal(err)
@@ -345,6 +338,95 @@ var flows = map[string]func(e *env){
 		if lerr.Status != 403 || lerr.Slug != "no_grant" || lerr.RequestID != "req-403" {
 			e.t.Fatalf("error = %#v", *lerr)
 		}
+	},
+	"token-rejected": func(e *env) {
+		c := e.enrolledAgent()
+		_, err := c.ListGrants(e.ctx)
+		e.see(err)
+		if lerr := mustErr(e.t, err); lerr.Status != 401 {
+			e.t.Fatalf("error = %#v", *lerr)
+		}
+		// The refused token was dropped, so this call exchanges again.
+		if _, err := c.ListGrants(e.ctx); err != nil {
+			e.t.Fatal(err)
+		}
+	},
+	"redirect-refused": func(e *env) {
+		c := e.enrolledAgent()
+		_, err := c.ListGrants(e.ctx)
+		e.see(err)
+		if lerr := mustErr(e.t, err); lerr.Status != 307 {
+			e.t.Fatalf("error = %#v", *lerr)
+		}
+	},
+	"bad-request-reason": func(e *env) {
+		c := e.enrolledAgent()
+		_, err := c.AWSCredentials(e.ctx, locksmith.AWSCredentialsRequest{RoleARN: "not-an-arn"})
+		e.see(err)
+		lerr := mustErr(e.t, err)
+		if lerr.Status != 400 || lerr.Slug != "bad_request" || lerr.Reason != "role_arn" || lerr.RequestID != "req-400" {
+			e.t.Fatalf("error = %#v", *lerr)
+		}
+	},
+	"mcp-upstreams": func(e *env) {
+		c := e.enrolledAgent()
+		names, err := c.ListMCPUpstreams(e.ctx)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		e.see(names)
+		if strings.Join(names, ",") != "github,linear" {
+			e.t.Fatalf("upstreams = %v", names)
+		}
+	},
+	"kms-encrypt": func(e *env) {
+		c := e.enrolledAgent()
+		kms, plaintext, order := c.KMS(), []byte(e.canary.Values["kms_plaintext"]), []byte("order=42")
+		sealed, err := kms.Encrypt(e.ctx, "kms_orders", plaintext, order)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		opened, err := kms.Decrypt(e.ctx, "kms_orders", sealed.Ciphertext, order)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if string(opened.Plaintext) != string(plaintext) || sealed.KeyVersion != 1 {
+			e.t.Fatal("decrypt did not give the plaintext back")
+		}
+		moved, err := kms.ReEncrypt(e.ctx, "kms_orders", sealed.Ciphertext, order, []byte("order=43"))
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if moved.KeyVersion != 2 || moved.SourceKeyVersion != 1 {
+			e.t.Fatalf("re-encrypted = %+v", moved)
+		}
+		key, err := kms.GenerateDataKey(e.ctx, "kms_orders", nil)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if string(key.Plaintext) != e.canary.Values["kms_data_key"] || len(key.Ciphertext) == 0 {
+			e.t.Fatal("wrong data key")
+		}
+		e.see(kms, sealed, opened, *opened, moved, key, *key)
+	},
+	"kms-sign": func(e *env) {
+		kms, message := e.enrolledAgent().KMS(), []byte("release-1.2.3")
+		signed, err := kms.Sign(e.ctx, "kms_orders", message)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if ok, err := kms.Verify(e.ctx, "kms_orders", message, signed.Signature); err != nil || !ok {
+			e.t.Fatalf("verify = %v, %v", ok, err)
+		}
+		mac, err := kms.GenerateMAC(e.ctx, "kms_orders", message)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		// A MAC that does not check out is an answer, not an error.
+		if ok, err := kms.VerifyMAC(e.ctx, "kms_orders", message, mac.MAC); err != nil || ok {
+			e.t.Fatalf("verify MAC = %v, %v", ok, err)
+		}
+		e.see(signed, mac)
 	},
 	"workload-token": func(e *env) {
 		c := e.agent(locksmith.WithWorkloadToken("lsw_ci_deploy", e.canary.Values["oidc_token"]))
@@ -405,21 +487,14 @@ func runScenario(t *testing.T, file string) []string {
 	return e.texts
 }
 
-// TestScenarios runs every scenario in fixtures/scenarios against the mock server.
+// TestScenarios runs every scenario in fixtures/scenarios against the mock server, and checks that
+// no canary value appears in any error message, or in the string, Go-syntax or JSON form of any
+// returned object or client.
 func TestScenarios(t *testing.T) {
-	for _, file := range scenarioFiles(t) {
-		t.Run(strings.TrimSuffix(filepath.Base(file), ".json"), func(t *testing.T) {
-			runScenario(t, file)
-		})
-	}
-}
-
-// TestCanary runs every scenario again and checks that no canary value appears in any error
-// message, or in the string, Go-syntax or JSON form of any returned object or client.
-func TestCanary(t *testing.T) {
 	c := loadCanary(t)
 	for _, file := range scenarioFiles(t) {
 		t.Run(strings.TrimSuffix(filepath.Base(file), ".json"), func(t *testing.T) {
+			t.Parallel()
 			texts := runScenario(t, file)
 			if len(texts) == 0 {
 				t.Fatal("the flow recorded nothing to check")

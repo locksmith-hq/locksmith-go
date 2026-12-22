@@ -76,8 +76,9 @@ func (e *Error) Error() string {
 const maxErrorBody = 64 << 10
 
 // errorFromResponse builds an *Error from a non-2xx response and closes its body. Only the known,
-// fixed fields of a problem or a gateway error are kept; the raw body is never put in the error.
-func errorFromResponse(resp *http.Response) *Error {
+// fixed fields of a problem or a gateway error are kept, without any of the held credentials; the
+// raw body is never put in the error.
+func errorFromResponse(resp *http.Response, held ...string) *Error {
 	defer resp.Body.Close()
 	e := &Error{Status: resp.StatusCode}
 	if resp.Request != nil {
@@ -98,6 +99,13 @@ func errorFromResponse(resp *http.Response) *Error {
 	if json.Unmarshal(data, &body) == nil {
 		e.Slug, e.RequestID, e.Reason = body.Error, body.RequestID, body.Reason
 		e.Type, e.Title, e.Detail = body.Type, body.Title, body.Detail
+	}
+	for _, field := range []*string{&e.Slug, &e.RequestID, &e.Reason, &e.Type, &e.Title, &e.Detail} {
+		for _, secret := range held {
+			if secret != "" {
+				*field = strings.ReplaceAll(*field, secret, Redacted)
+			}
+		}
 	}
 	return e
 }

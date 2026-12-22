@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	locksmith "github.com/locksmith-hq/locksmith-sdks/go"
-	"github.com/locksmith-hq/locksmith-sdks/go/gateway"
-	"github.com/locksmith-hq/locksmith-sdks/go/management"
+	locksmith "github.com/locksmith-hq/locksmith-go"
+	"github.com/locksmith-hq/locksmith-go/gateway"
+	"github.com/locksmith-hq/locksmith-go/management"
 )
 
 const (
@@ -25,16 +25,17 @@ const (
 )
 
 // tokenServer is a control plane and gateway in one that counts exchanges and hands out tokens
-// expiring at expiresAt().
+// that live expiresIn seconds. Its expires_at is long past, and must not matter.
 type tokenServer struct {
 	*httptest.Server
 	exchanges atomic.Int32
 	delay     time.Duration
-	expiresAt func() time.Time
+	expiresIn int
+	refuse    atomic.Bool // the gateway answers 401
 }
 
 func newTokenServer(t *testing.T) *tokenServer {
-	ts := &tokenServer{expiresAt: func() time.Time { return time.Now().Add(15 * time.Minute) }}
+	ts := &tokenServer{expiresIn: 900}
 	ts.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/agent-tokens":
@@ -44,10 +45,15 @@ func newTokenServer(t *testing.T) *tokenServer {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token": fmt.Sprintf("%s-%d", fakeToken, n),
 				"token_type":   "Bearer",
-				"expires_in":   900,
-				"expires_at":   ts.expiresAt().UTC().Format(time.RFC3339),
+				"expires_in":   ts.expiresIn,
+				"expires_at":   "2000-01-01T00:00:00Z",
 			})
-		case "/v1/grants":
+		case "/v1/grants", "/mcp":
+			if ts.refuse.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"unauthenticated","request_id":"r"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"agent_id":"0190d8a4-0000-7000-8000-0000000000a1","grants":[]}`)
 		default:
@@ -99,7 +105,6 @@ func TestRefreshWithinSixtySecondsOfExpiry(t *testing.T) {
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
 	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
-	ts.expiresAt = func() time.Time { return clock().Add(15 * time.Minute) }
 	c := newAgent(t, ts.URL, locksmith.WithClock(clock))
 	ctx := context.Background()
 
@@ -146,17 +151,170 @@ func TestWaiterContextCancelDoesNotBreakExchange(t *testing.T) {
 }
 
 func TestNewAgentClientValidates(t *testing.T) {
+	t.Setenv(locksmith.EnvEnrollmentSecret, "")
+	urls := []locksmith.AgentOption{locksmith.WithControlPlaneURL("http://x"), locksmith.WithGatewayURL("http://x")}
+	secret := locksmith.WithEnrollmentSecret(fakeSecret)
 	cases := map[string][]locksmith.AgentOption{
-		"no urls":       {locksmith.WithEnrollmentSecret(fakeSecret)},
-		"no credential": {locksmith.WithControlPlaneURL("http://x"), locksmith.WithGatewayURL("http://x")},
-		"two credentials": {locksmith.WithControlPlaneURL("http://x"), locksmith.WithGatewayURL("http://x"),
-			locksmith.WithEnrollmentSecret(fakeSecret), locksmith.WithWorkloadToken("lsw_x", "oidc")},
+		"no urls":                 {secret},
+		"no control plane":        {secret, locksmith.WithGatewayURL("http://x")},
+		"relative url":            {secret, locksmith.WithControlPlaneURL("http://x"), locksmith.WithGatewayURL("x/y")},
+		"no credential":           urls,
+		"two credentials":         append(urls[:2:2], secret, locksmith.WithWorkloadToken("lsw_x", "oidc")),
+		"empty enrollment secret": append(urls[:2:2], locksmith.WithEnrollmentSecret("")),
+		"empty OIDC token":        append(urls[:2:2], locksmith.WithWorkloadToken("lsw_x", "")),
+		"no policy":               append(urls[:2:2], locksmith.WithWorkloadToken("", "oidc")),
+		"empty agent token":       append(urls[:2:2], locksmith.WithAgentToken("")),
+		"nil token function":      append(urls[:2:2], locksmith.WithAgentTokenFunc(nil)),
 	}
 	for name, opts := range cases {
 		if _, err := locksmith.NewAgentClient(opts...); err == nil {
 			t.Errorf("%s: want an error", name)
 		} else if strings.Contains(err.Error(), fakeSecret) {
 			t.Errorf("%s: error shows the secret", name)
+		}
+	}
+}
+
+func TestAgentClientReadsTheEnvironment(t *testing.T) {
+	ts := newTokenServer(t)
+	t.Setenv(locksmith.EnvGatewayURL, ts.URL)
+	t.Setenv(locksmith.EnvControlPlaneURL, ts.URL)
+	t.Setenv(locksmith.EnvEnrollmentSecret, fakeSecret)
+	c, err := locksmith.NewAgentClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListGrants(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStaleTokenIsUsedOnceNotExchangedTwice(t *testing.T) {
+	ts := newTokenServer(t)
+	ts.expiresIn = 30
+	c := newAgent(t, ts.URL)
+	for want := int32(1); want <= 2; want++ {
+		if _, err := c.ListGrants(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if n := ts.exchanges.Load(); n != want {
+			t.Fatalf("exchanges = %d, want %d", n, want)
+		}
+	}
+}
+
+func TestAgentTokenFuncIsAskedEveryCall(t *testing.T) {
+	ts := newTokenServer(t)
+	asked := 0
+	c, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(ts.URL), locksmith.WithAgentTokenFunc(func(context.Context) (string, error) {
+		asked++
+		return fakeToken, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := c.ListGrants(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if asked != 2 || ts.exchanges.Load() != 0 {
+		t.Fatalf("asked %d times, %d exchanges", asked, ts.exchanges.Load())
+	}
+}
+
+func TestHTTPClientSendsTheTokenOnlyToTheGateway(t *testing.T) {
+	ts := newTokenServer(t)
+	c := newAgent(t, ts.URL)
+	hc := c.HTTPClient()
+	get := func() int {
+		t.Helper()
+		resp, err := hc.Get(c.MCPURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if s := get(); s != 200 {
+		t.Fatalf("status %d", s)
+	}
+	// A 401 drops the token, so the next request exchanges again.
+	ts.refuse.Store(true)
+	if s := get(); s != 401 {
+		t.Fatalf("status %d", s)
+	}
+	ts.refuse.Store(false)
+	if s := get(); s != 200 || ts.exchanges.Load() != 2 {
+		t.Fatalf("status %d, %d exchanges", s, ts.exchanges.Load())
+	}
+
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the request reached another origin")
+	}))
+	defer other.Close()
+	if _, err := hc.Post(other.URL, "text/plain", strings.NewReader("x")); err == nil {
+		t.Fatal("want an error for another origin")
+	}
+}
+
+func TestErrorsHideWhatTheServerEchoes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"title": "Bad", "detail": string(body) + r.Header.Get("Authorization")})
+	}))
+	defer srv.Close()
+	_, err := newAgent(t, srv.URL).ListGrants(context.Background())
+	if err == nil || strings.Contains(err.Error(), fakeSecret) {
+		t.Fatalf("err = %v", err)
+	}
+	mc, err := locksmith.NewManagementClient(srv.URL, locksmith.WithPersonToken("person-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mc.GetAgentWithResponse(context.Background(), "agt_a"); err == nil || strings.Contains(err.Error(), "person-secret") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestKMSRefusesAnUnexpectedAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"plaintext":"not base64!"}`)
+	}))
+	defer srv.Close()
+	c, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithAgentToken(fakeToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := c.KMS().Verify(ctx, "kms_a", nil, nil); err == nil {
+		t.Error("verify without `valid` must fail, not say false")
+	}
+	if _, err := c.KMS().Decrypt(ctx, "kms_a", nil, nil); err == nil || strings.Contains(err.Error(), "not base64") {
+		t.Errorf("decrypt: err = %v", err)
+	}
+}
+
+func TestIDsStayInTheirPathSegment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("a request was sent to %s", r.URL)
+	}))
+	defer srv.Close()
+	agent, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithAgentToken(fakeToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := management.NewClientWithResponses(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", ".", ".."} {
+		if _, err := agent.KMS().Sign(context.Background(), id, nil); err == nil {
+			t.Errorf("KMS key %q: want an error", id)
+		}
+		if _, err := client.DeleteAgentWithResponse(context.Background(), id); err == nil {
+			t.Errorf("agent %q: want an error", id)
 		}
 	}
 }
@@ -184,7 +342,7 @@ func TestRedaction(t *testing.T) {
 	oauth := management.OAuthToken{AccessToken: secret, RefreshToken: secret}
 	aws := gateway.AwsCredentials{AccessKeyId: "AKIA", SecretAccessKey: secret, SessionToken: secret}
 	values := []any{enroll, &enroll, token, &token, req, &req, wreq, oauth, aws, &aws,
-		struct{ T management.AgentToken }{token}}
+		struct{ T management.AgentToken }{token}, management.GetAgentResponse{Body: []byte(secret)}}
 	for _, v := range values {
 		s := fmt.Sprintf("%v|%+v|%#v|%s", v, v, v, v)
 		if strings.Contains(s, secret) {
@@ -208,8 +366,10 @@ func TestRedaction(t *testing.T) {
 }
 
 func TestManagementClientNeedsToken(t *testing.T) {
-	if _, err := locksmith.NewManagementClient("http://x"); err == nil {
-		t.Fatal("want an error without a token")
+	for _, opts := range [][]locksmith.ManagementOption{nil, {locksmith.WithPersonToken("")}, {locksmith.WithPersonTokenFunc(nil)}} {
+		if _, err := locksmith.NewManagementClient("http://x", opts...); err == nil {
+			t.Fatal("want an error without a token")
+		}
 	}
 	mc, err := locksmith.NewManagementClient("http://x", locksmith.WithPersonToken("person-secret"), locksmith.WithOrg("org_a"))
 	if err != nil {
@@ -243,9 +403,10 @@ func TestPersonTokenFuncAndForOrg(t *testing.T) {
 }
 
 func TestPagingStopsOnRepeatedCursor(t *testing.T) {
-	c := "same"
+	cursors, page := []string{"a", "b"}, 0
 	_, err := locksmith.Collect(context.Background(), func(ctx context.Context, cursor *string) ([]int, *string, error) {
-		return []int{1}, &c, nil
+		page++
+		return []int{1}, &cursors[page%2], nil
 	})
 	if !errors.Is(err, locksmith.ErrCursorLoop) {
 		t.Fatalf("err = %v", err)

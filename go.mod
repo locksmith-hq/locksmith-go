@@ -1,4 +1,4 @@
-module github.com/locksmith-hq/locksmith-sdks/go
+module github.com/locksmith-hq/locksmith-go
 
 go 1.24.0
 

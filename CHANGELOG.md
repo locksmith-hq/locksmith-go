@@ -25,6 +25,7 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 - Every generated type with a credential field is redacted. The list was kept by hand and had fallen behind the API.
 - A credential that a server echoes in an error is taken out of it.
 - Paging stops on any repeated cursor, not only on two equal ones in a row.
+- An id of `..` is refused. It used to be dropped from the URL, so the call reached another resource.
 
 ### Changed
 

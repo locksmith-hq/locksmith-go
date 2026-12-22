@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 
 	"github.com/locksmith-hq/locksmith-go/gateway"
 	"github.com/locksmith-hq/locksmith-go/internal/redact"
+	"github.com/locksmith-hq/locksmith-go/internal/segment"
 )
 
 // KMS uses KMS keys the agent has a grant on, without ever holding one. Get it from
@@ -180,11 +180,12 @@ var errKMSAnswer = errors.New("locksmith: unexpected KMS answer")
 type kmsResult struct{ gateway.KmsResult }
 
 func (k KMS) do(ctx context.Context, key string, op gateway.KmsOperationParamsOperation, req gateway.KmsRequest) (*kmsResult, error) {
-	if key == "" {
-		return nil, errors.New("locksmith: the KMS key id is empty")
+	id, err := segment.Escape(key)
+	if err != nil {
+		return nil, err
 	}
 	var out kmsResult
-	path := "/v1/kms/keys/" + url.PathEscape(key) + "/" + string(op)
+	path := "/v1/kms/keys/" + id + "/" + string(op)
 	if err := k.agent.gatewayCall(ctx, http.MethodPost, path, req, &out.KmsResult); err != nil {
 		return nil, err
 	}

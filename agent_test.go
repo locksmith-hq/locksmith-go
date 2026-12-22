@@ -294,8 +294,28 @@ func TestKMSRefusesAnUnexpectedAnswer(t *testing.T) {
 	if _, err := c.KMS().Decrypt(ctx, "kms_a", nil, nil); err == nil || strings.Contains(err.Error(), "not base64") {
 		t.Errorf("decrypt: err = %v", err)
 	}
-	if _, err := c.KMS().Sign(ctx, "", nil); err == nil {
-		t.Error("want an error for an empty key id")
+}
+
+func TestIDsStayInTheirPathSegment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("a request was sent to %s", r.URL)
+	}))
+	defer srv.Close()
+	agent, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithAgentToken(fakeToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := management.NewClientWithResponses(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", ".", ".."} {
+		if _, err := agent.KMS().Sign(context.Background(), id, nil); err == nil {
+			t.Errorf("KMS key %q: want an error", id)
+		}
+		if _, err := client.DeleteAgentWithResponse(context.Background(), id); err == nil {
+			t.Errorf("agent %q: want an error", id)
+		}
 	}
 }
 

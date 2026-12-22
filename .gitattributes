@@ -1,2 +1,4 @@
+# The same bytes on every system: generated files and shared scenarios are compared.
+* text=auto eol=lf
 *.gen.go linguist-generated=true
 spec/*.json linguist-generated=true

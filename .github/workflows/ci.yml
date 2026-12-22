@@ -1,33 +1,61 @@
 name: ci
 
-# Builds, lints and tests the SDK. Publishes nothing.
+# Tests on every supported version and system, lint, the built package used by a clean project, and known
+# vulnerabilities. `ci` is the one check to require. Runs every week too, so a new advisory or a new release of a
+# dependency shows up without a push. Publishes nothing.
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: test (go ${{ matrix.go }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         go: ["1.24", "stable"]
+        include:
+          - { os: macos-latest, go: "stable" }
+          - { os: windows-latest, go: "stable" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: |
+            go.sum
+            internal/tools/go.sum
+      - run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ matrix.go }}
+          go-version: stable
           cache-dependency-path: |
             go.sum
             internal/tools/go.sum
@@ -35,6 +63,56 @@ jobs:
         run: python3 fixtures/validate.py
       - run: test -z "$(gofmt -l .)"
       - run: go mod tidy -diff
+      - run: cd internal/tools && go mod tidy -diff
       - run: make vet
+      - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - run: make check-generated
-      - run: make test
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: |
+            go.sum
+            internal/tools/go.sum
+      - name: A clean module can import and build it
+        run: |
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          go mod init example.com/app
+          go mod edit -replace "github.com/locksmith-hq/locksmith-go=$GITHUB_WORKSPACE"
+          printf 'package main\n\nimport locksmith "github.com/locksmith-hq/locksmith-go"\n\nfunc main() { println(locksmith.Version) }\n' > main.go
+          go mod tidy
+          go run .
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: |
+            go.sum
+            internal/tools/go.sum
+      - name: No known vulnerability in code the SDK calls
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  ci:
+    if: always()
+    needs: [test, lint, package, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every job above passed
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: test "$FAILED" = false

@@ -2,20 +2,17 @@ package locksmith
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/locksmith-hq/locksmith-sdks/go/management"
+	"github.com/locksmith-hq/locksmith-go/management"
 )
 
 // OrgHeader is the header that selects a team workspace for a management call.
 const OrgHeader = "X-Locksmith-Org"
-
-// TokenFunc returns a bearer token for one request. It is called before every request, so it can
-// hand out a token that a sign-in library keeps fresh.
-type TokenFunc func(ctx context.Context) (string, error)
 
 // ManagementClient calls the control plane's management API (spec/control-plane.json) as a person.
 //
@@ -43,7 +40,10 @@ type ManagementOption func(*managementConfig)
 // WithPersonToken signs every call with this person access token.
 func WithPersonToken(token string) ManagementOption {
 	return func(c *managementConfig) {
-		c.token = func(context.Context) (string, error) { return token, nil }
+		c.token = nil
+		if token != "" {
+			c.token = fixedToken(token)
+		}
 	}
 }
 
@@ -58,7 +58,8 @@ func WithOrg(orgID string) ManagementOption {
 	return func(c *managementConfig) { c.org = orgID }
 }
 
-// WithManagementHTTPClient uses this HTTP client instead of http.DefaultClient.
+// WithManagementHTTPClient uses this HTTP client (a copy, with redirects off) instead of
+// a default one with a 30-second timeout.
 func WithManagementHTTPClient(hc *http.Client) ManagementOption {
 	return func(c *managementConfig) { c.httpClient = hc }
 }
@@ -83,35 +84,29 @@ func ForOrg(orgID string) management.RequestEditorFn {
 	}
 }
 
-// NewManagementClient returns a client for the control plane at baseURL (for example
+// NewManagementClient returns a client for the control plane at controlPlaneURL (for example
 // "https://locksmith.example.com"). A person token is required: pass WithPersonToken or
 // WithPersonTokenFunc.
-func NewManagementClient(baseURL string, opts ...ManagementOption) (*ManagementClient, error) {
+func NewManagementClient(controlPlaneURL string, opts ...ManagementOption) (*ManagementClient, error) {
 	cfg := managementConfig{}
 	for _, o := range opts {
 		o(&cfg)
 	}
-	if baseURL == "" {
-		return nil, errors.New("locksmith: the control-plane URL is required")
+	base, err := baseURL("control-plane", controlPlaneURL)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.token == nil {
 		return nil, errors.New("locksmith: a person token is required (WithPersonToken or WithPersonTokenFunc)")
-	}
-	hc := cfg.httpClient
-	if hc == nil {
-		hc = http.DefaultClient
 	}
 	tokenFn, org, ua := cfg.token, cfg.org, cfg.userAgent
 	if ua == "" {
 		ua = userAgent
 	}
 	auth := func(ctx context.Context, req *http.Request) error {
-		tok, err := tokenFn(ctx)
+		tok, err := readToken(ctx, "person", tokenFn)
 		if err != nil {
-			return fmt.Errorf("locksmith: person token: %w", err)
-		}
-		if tok == "" {
-			return errors.New("locksmith: the person token is empty")
+			return err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		if org != "" {
@@ -121,17 +116,17 @@ func NewManagementClient(baseURL string, opts ...ManagementOption) (*ManagementC
 		return nil
 	}
 	copts := []management.ClientOption{
-		management.WithHTTPClient(errorDoer{hc}),
+		management.WithHTTPClient(errorDoer{httpClient(cfg.httpClient)}),
 		management.WithRequestEditorFn(auth),
 	}
 	for _, e := range cfg.editors {
 		copts = append(copts, management.WithRequestEditorFn(e))
 	}
-	inner, err := management.NewClientWithResponses(strings.TrimRight(baseURL, "/"), copts...)
+	inner, err := management.NewClientWithResponses(base, copts...)
 	if err != nil {
 		return nil, fmt.Errorf("locksmith: %w", err)
 	}
-	return &ManagementClient{ClientWithResponses: inner, baseURL: baseURL, org: org}, nil
+	return &ManagementClient{ClientWithResponses: inner, baseURL: base, org: org}, nil
 }
 
 // String never shows the person token.
@@ -149,6 +144,11 @@ func (c *ManagementClient) String() string {
 // GoString never shows the person token.
 func (c *ManagementClient) GoString() string { return c.String() }
 
+// MarshalJSON never shows the person token.
+func (c *ManagementClient) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]string{"control_plane": c.baseURL, "org": c.org})
+}
+
 // errorDoer turns every non-2xx response into an *Error, so the generated client returns it as
 // its error.
 type errorDoer struct{ hc *http.Client }
@@ -158,14 +158,8 @@ func (d errorDoer) Do(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, transportError(req, err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, errorFromResponse(resp)
+	if !success(resp) {
+		return nil, errorFromResponse(resp, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
 	}
 	return resp, nil
-}
-
-// transportError wraps a network failure with the call's method and path. The *url.Error from
-// net/http holds the URL, which carries no credential in this API.
-func transportError(req *http.Request, err error) error {
-	return fmt.Errorf("locksmith: %s %s: %w", req.Method, req.URL.Path, err)
 }

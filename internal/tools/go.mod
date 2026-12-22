@@ -1,4 +1,4 @@
-module github.com/locksmith-hq/locksmith-sdks/go/internal/tools
+module github.com/locksmith-hq/locksmith-go/internal/tools
 
 go 1.24.3
 

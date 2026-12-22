@@ -21,9 +21,9 @@ import (
 //	}
 type PageFunc[T any] func(ctx context.Context, cursor *string) (items []T, next *string, err error)
 
-// ErrCursorLoop is returned when a list hands back the cursor it was just given, which would
+// ErrCursorLoop is returned when a list hands back a cursor it already gave, which would
 // otherwise page forever.
-var ErrCursorLoop = errors.New("locksmith: the list returned the same cursor again")
+var ErrCursorLoop = errors.New("locksmith: the list returned a cursor it already gave")
 
 // All iterates over every item of a paged `{items, next}` list, fetching pages as needed. It stops
 // at the first error, which it yields with a zero item.
@@ -35,6 +35,7 @@ var ErrCursorLoop = errors.New("locksmith: the list returned the same cursor aga
 func All[T any](ctx context.Context, fetch PageFunc[T]) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var cursor *string
+		seen := map[string]bool{}
 		for {
 			if err := ctx.Err(); err != nil {
 				var zero T
@@ -55,12 +56,13 @@ func All[T any](ctx context.Context, fetch PageFunc[T]) iter.Seq2[T, error] {
 			if next == nil || *next == "" {
 				return
 			}
-			if cursor != nil && *cursor == *next {
+			if seen[*next] {
 				var zero T
 				yield(zero, ErrCursorLoop)
 				return
 			}
 			n := *next
+			seen[n] = true
 			cursor = &n
 		}
 	}

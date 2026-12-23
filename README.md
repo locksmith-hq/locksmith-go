@@ -135,6 +135,7 @@ are shared by the Locksmith SDKs in every language and synced into this reposito
 ```sh
 go vet ./...
 go test -race ./...      # or: make vet test
+make coverage            # fails under 85% of the code outside management/ and gateway/ (generated)
 ```
 
 The tests need `python3` on the path: each scenario in `fixtures/scenarios` starts

@@ -1,6 +1,6 @@
 name: ci
 
-# Tests on every supported version and system, lint, the built package used by a clean project, and known
+# Tests on every supported version and system, test coverage, lint, the built package used by a clean project, and known
 # vulnerabilities. `ci` is the one check to require. Runs every week too, so a new advisory or a new release of a
 # dependency shows up without a push. Publishes nothing.
 on:
@@ -68,6 +68,25 @@ jobs:
       - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - run: make check-generated
 
+  # Fails under 85% of the lines we write; generated code is left out.
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: |
+            go.sum
+            internal/tools/go.sum
+      - run: make coverage
+
   package:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -108,7 +127,7 @@ jobs:
 
   ci:
     if: always()
-    needs: [test, lint, package, audit]
+    needs: [test, coverage, lint, package, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:

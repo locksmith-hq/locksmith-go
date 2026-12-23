@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -410,5 +411,180 @@ func TestPagingStopsOnRepeatedCursor(t *testing.T) {
 	})
 	if !errors.Is(err, locksmith.ErrCursorLoop) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// headerTransport adds a header, as a caller's own proxy or tracing transport would.
+type headerTransport struct{ name, value string }
+
+func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set(h.name, h.value)
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestCallersHTTPClientAndUserAgentAreUsed(t *testing.T) {
+	var got []http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Clone())
+		if r.URL.Path == "/redirect" {
+			t.Error("a redirect was followed")
+		}
+		http.Redirect(w, r, "/redirect", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	hc := &http.Client{Transport: headerTransport{"X-Trace", "abc"}}
+	agent, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithAgentToken(fakeToken),
+		locksmith.WithHTTPClient(hc), locksmith.WithUserAgent("my-agent/1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := locksmith.NewManagementClient(srv.URL, locksmith.WithPersonToken("p"),
+		locksmith.WithManagementHTTPClient(hc), locksmith.WithManagementUserAgent("my-agent/1"),
+		locksmith.WithRequestEditor(func(_ context.Context, r *http.Request) error {
+			// Runs after the SDK's own headers, so it can see and change them.
+			r.Header.Set("X-Seen", r.Header.Get("User-Agent"))
+			return nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The redirect is an error for both: following it would send the credential elsewhere.
+	if _, err := agent.ListGrants(context.Background()); err == nil {
+		t.Error("agent: want an error for a redirect")
+	}
+	if _, err := mc.GetAgentWithResponse(context.Background(), "agt_a"); err == nil {
+		t.Error("management: want an error for a redirect")
+	}
+	if len(got) != 2 {
+		t.Fatalf("%d requests, want 2", len(got))
+	}
+	for _, h := range got {
+		if h.Get("X-Trace") != "abc" || h.Get("User-Agent") != "my-agent/1" {
+			t.Errorf("headers %v", h)
+		}
+	}
+	if got[1].Get("X-Seen") != "my-agent/1" {
+		t.Errorf("the request editor saw User-Agent %q", got[1].Get("X-Seen"))
+	}
+	if hc.CheckRedirect != nil {
+		t.Error("the caller's own client was changed")
+	}
+}
+
+func TestWorkloadTokenFuncIsReadForEveryExchange(t *testing.T) {
+	var sent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/workload-tokens" {
+			var body struct{ Policy, Token string }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sent = append(sent, body.Policy+" "+body.Token)
+			_, _ = io.WriteString(w, `{"access_token":"t","expires_in":900}`)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"unauthenticated","request_id":"r"}`)
+	}))
+	defer srv.Close()
+	reads := 0
+	readErr := error(nil)
+	c, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithControlPlaneURL(srv.URL),
+		locksmith.WithWorkloadTokenFunc("lsw_ci", func(context.Context) (string, error) {
+			reads++
+			return fmt.Sprintf("oidc-%d\n", reads), readErr
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each 401 drops the agent token, so the next call exchanges a freshly read OIDC token.
+	for range 2 {
+		var refused *locksmith.Error
+		if _, err := c.ListMCPUpstreams(context.Background()); !errors.As(err, &refused) || refused.Status != http.StatusUnauthorized {
+			t.Fatalf("err = %v, want a 401", err)
+		}
+	}
+	if want := []string{"lsw_ci oidc-1", "lsw_ci oidc-2"}; !slices.Equal(sent, want) {
+		t.Fatalf("exchanged %q, want %q", sent, want)
+	}
+	readErr = errors.New("the token file is gone")
+	if _, err := c.ListGrants(context.Background()); !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want the reader's own error", err)
+	}
+	if len(sent) != 2 {
+		t.Fatal("an exchange was sent without an OIDC token")
+	}
+}
+
+func TestUnusableAnswersAreErrors(t *testing.T) {
+	const leaked = "leaked-by-the-server"
+	answer := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, answer)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+
+	for _, answer = range []string{`{"access_token":"","expires_in":900}`, `{"access_token":"` + leaked + `","expires_in":0}`} {
+		if tok, err := newAgent(t, srv.URL).AccessToken(ctx); err == nil || strings.Contains(err.Error(), leaked) {
+			t.Errorf("%s: token %q, err %v", answer, tok, err)
+		}
+	}
+
+	c, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithAgentToken(fakeToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := locksmith.RelayRequest{Method: "GET", URL: "https://api.example.com"}
+	answer = `{"status":200,"headers":[],"body_base64":"` + leaked + `!"}`
+	if _, err := c.Relay(ctx, relay); err == nil || strings.Contains(err.Error(), leaked) {
+		t.Errorf("relay: err = %v", err)
+	}
+	if _, err := c.Relay(ctx, locksmith.RelayRequest{}); err == nil {
+		t.Error("a relay without a method and a URL must be refused")
+	}
+
+	// A KMS result without its field is never returned as an empty one.
+	answer = `{"plaintext":"cA==","key_version":1}`
+	kms := c.KMS()
+	for name, call := range map[string]func() (any, error){
+		"encrypt":           func() (any, error) { return kms.Encrypt(ctx, "k", []byte("p"), nil) },
+		"re-encrypt":        func() (any, error) { return kms.ReEncrypt(ctx, "k", []byte("c"), nil, nil) },
+		"generate data key": func() (any, error) { return kms.GenerateDataKey(ctx, "k", nil) },
+		"sign":              func() (any, error) { return kms.Sign(ctx, "k", []byte("m")) },
+		"generate MAC":      func() (any, error) { return kms.GenerateMAC(ctx, "k", []byte("m")) },
+		"verify MAC":        func() (any, error) { return kms.VerifyMAC(ctx, "k", []byte("m"), []byte("x")) },
+	} {
+		if got, err := call(); err == nil {
+			t.Errorf("%s: %v, want an error", name, got)
+		}
+	}
+}
+
+func TestPagingStopsWhenAskedTo(t *testing.T) {
+	next, pages := "n", 0
+	fetch := func(context.Context, *string) ([]int, *string, error) {
+		pages++
+		return []int{1, 2}, &next, nil
+	}
+	for range locksmith.All(context.Background(), fetch) {
+		break
+	}
+	if pages != 1 {
+		t.Fatalf("%d pages were fetched after the loop stopped", pages)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := locksmith.Collect(ctx, fetch); !errors.Is(err, context.Canceled) || pages != 1 {
+		t.Fatalf("err = %v after %d pages", err, pages)
+	}
+	broken := errors.New("page two failed")
+	got, err := locksmith.Collect(context.Background(), func(_ context.Context, cursor *string) ([]int, *string, error) {
+		if cursor != nil {
+			return nil, nil, broken
+		}
+		return []int{1}, &next, nil
+	})
+	if !errors.Is(err, broken) || !slices.Equal(got, []int{1}) {
+		t.Fatalf("got %v, err %v", got, err)
 	}
 }

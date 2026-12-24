@@ -95,8 +95,8 @@ counted from `expires_in` on the local clock). Concurrent callers share one exch
 not cancel it for the others. A 401 from the gateway fails that call and drops the token, so the next call
 exchanges again.
 
-A gateway refusal is a `*locksmith.Error` with `Status`, `Slug` (such as `no_grant`), `RequestID` and, for
-`bad_request`, `Reason`. KMS also has `ReEncrypt`, `GenerateDataKey`, `Sign`, `Verify`, `GenerateMAC` and
+A gateway refusal is a `*locksmith.Error` with `Status`, `Slug` (such as `no_grant`), `RequestID`, `Detail`
+when the gateway explains it and, for `bad_request`, `Reason`. KMS also has `ReEncrypt`, `GenerateDataKey`, `Sign`, `Verify`, `GenerateMAC` and
 `VerifyMAC`; a signature or MAC that does not match is `false`, not an error. Neither client retries a call or
 follows a redirect, and both time out after 30 seconds unless you pass your own HTTP client.
 

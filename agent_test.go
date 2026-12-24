@@ -515,6 +515,42 @@ func TestWorkloadTokenFuncIsReadForEveryExchange(t *testing.T) {
 	}
 }
 
+func TestAGatewayRefusalSaysWhy(t *testing.T) {
+	const token, why = "agent-token-canary", "this secret can only be used on https://api.example.com"
+	answer := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, answer)
+	}))
+	defer srv.Close()
+	c, err := locksmith.NewAgentClient(locksmith.WithGatewayURL(srv.URL), locksmith.WithAgentToken(token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := func(body string) *locksmith.Error {
+		t.Helper()
+		answer = body
+		var e *locksmith.Error
+		if _, err := c.ListGrants(context.Background()); !errors.As(err, &e) {
+			t.Fatalf("err = %v, want a *locksmith.Error", err)
+		}
+		return e
+	}
+	e := refused(`{"error":"no_grant","message":"` + why + `","request_id":"r1"}`)
+	if e.Slug != "no_grant" || e.Detail != why {
+		t.Errorf("got slug %q and detail %q", e.Slug, e.Detail)
+	}
+	if want := "403 no_grant: " + why + " [request_id r1]"; !strings.HasSuffix(e.Error(), want) {
+		t.Errorf("Error() = %q, want it to end in %q", e.Error(), want)
+	}
+	if e := refused(`{"error":"no_grant","request_id":"r1"}`); e.Detail != "" {
+		t.Errorf("detail %q from an answer without one", e.Detail)
+	}
+	if e := refused(`{"error":"no_grant","message":"bad token ` + token + `","request_id":"r1"}`); strings.Contains(e.Error(), token) {
+		t.Error("the error has the token the server echoed")
+	}
+}
+
 func TestUnusableAnswersAreErrors(t *testing.T) {
 	const leaked = "leaked-by-the-server"
 	answer := ""

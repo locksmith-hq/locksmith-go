@@ -11,8 +11,8 @@ import (
 // Error is returned for every non-2xx answer from the control plane or the gateway.
 //
 // A control-plane error (an RFC 9457 problem) fills Type, Title and Detail. A gateway error fills
-// Slug (the `error` field, such as "no_grant" or "unauthenticated"), RequestID and, for
-// "bad_request", Reason. Status is always the HTTP status. Use errors.As to get one:
+// Slug (the `error` field, such as "no_grant" or "unauthenticated"), RequestID, Detail when the
+// gateway explains the refusal and, for "bad_request", Reason. Status is always the HTTP status. Use errors.As to get one:
 //
 //	var lerr *locksmith.Error
 //	if errors.As(err, &lerr) && lerr.Status == 404 { ... }
@@ -31,8 +31,9 @@ type Error struct {
 	Reason    string
 
 	// Control-plane problems (RFC 9457).
-	Type   string
-	Title  string
+	Type  string
+	Title string
+	// Detail explains the error in a sentence. The gateway sends it too, for some refusals.
 	Detail string
 }
 
@@ -95,10 +96,14 @@ func errorFromResponse(resp *http.Response, held ...string) *Error {
 		Type      string `json:"type"`
 		Title     string `json:"title"`
 		Detail    string `json:"detail"`
+		Message   string `json:"message"`
 	}
 	if json.Unmarshal(data, &body) == nil {
 		e.Slug, e.RequestID, e.Reason = body.Error, body.RequestID, body.Reason
 		e.Type, e.Title, e.Detail = body.Type, body.Title, body.Detail
+		if e.Slug != "" && e.Detail == "" {
+			e.Detail = body.Message // The gateway's name for its explanation.
+		}
 	}
 	for _, field := range []*string{&e.Slug, &e.RequestID, &e.Reason, &e.Type, &e.Title, &e.Detail} {
 		for _, secret := range held {

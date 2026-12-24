@@ -28,9 +28,11 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         go: ["1.24", "stable"]
-        include:
-          - { os: macos-latest, go: "stable" }
-          - { os: windows-latest, go: "stable" }
+        # macOS only after a merge, weekly and by hand: GitHub has few macOS runners, and a pull request that waits too long
+        # for one gets its job cancelled, so `ci` fails with no test having run.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[{"os": "windows-latest", "go": "stable"}]'
+          || '[{"os": "macos-latest", "go": "stable"}, {"os": "windows-latest", "go": "stable"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -12,6 +12,7 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 - `agent.HTTPClient()` and `agent.MCPURL()` for MCP clients: the token goes to the gateway's origin only.
 - The URLs and the enrollment secret can come from the environment.
 - `Error.Detail` and the error's text say why the gateway refused a call, when it explains it.
+- `WithAPIKey`, and `LOCKSMITH_API_KEY` for a `ManagementClient` given no token.
 
 ### Fixed
 

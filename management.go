@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/locksmith-hq/locksmith-go/management"
@@ -14,7 +15,8 @@ import (
 // OrgHeader is the header that selects a team workspace for a management call.
 const OrgHeader = "X-Locksmith-Org"
 
-// ManagementClient calls the control plane's management API (spec/control-plane.json) as a person.
+// ManagementClient calls the control plane's management API (spec/control-plane.json), with an
+// API key or as a person.
 //
 // It embeds the generated *management.ClientWithResponses, so every operation is a method on it,
 // for example ListAgentsWithResponse or GetAgentWithResponse. A non-2xx answer is returned as an
@@ -28,6 +30,7 @@ type ManagementClient struct {
 
 type managementConfig struct {
 	token      TokenFunc
+	tokenSet   bool // an option chose the token, so the environment is not asked
 	org        string
 	httpClient *http.Client
 	userAgent  string
@@ -40,7 +43,7 @@ type ManagementOption func(*managementConfig)
 // WithPersonToken signs every call with this person access token.
 func WithPersonToken(token string) ManagementOption {
 	return func(c *managementConfig) {
-		c.token = nil
+		c.token, c.tokenSet = nil, true
 		if token != "" {
 			c.token = fixedToken(token)
 		}
@@ -49,8 +52,11 @@ func WithPersonToken(token string) ManagementOption {
 
 // WithPersonTokenFunc signs every call with the token fn returns at that moment.
 func WithPersonTokenFunc(fn TokenFunc) ManagementOption {
-	return func(c *managementConfig) { c.token = fn }
+	return func(c *managementConfig) { c.token, c.tokenSet = fn, true }
 }
+
+// WithAPIKey signs every call with this API key (lsuk_... or lssk_...).
+func WithAPIKey(key string) ManagementOption { return WithPersonToken(key) }
 
 // WithOrg sends X-Locksmith-Org with this org's public id (org_...) on every call, to act in a
 // team workspace. Without it a person acts in their personal org. Use ForOrg for a single call.
@@ -85,8 +91,8 @@ func ForOrg(orgID string) management.RequestEditorFn {
 }
 
 // NewManagementClient returns a client for the control plane at controlPlaneURL (for example
-// "https://locksmith.example.com"). A person token is required: pass WithPersonToken or
-// WithPersonTokenFunc.
+// "https://locksmith.example.com"). It signs in with WithAPIKey, WithPersonToken or
+// WithPersonTokenFunc; without any of them, with the API key in EnvAPIKey.
 func NewManagementClient(controlPlaneURL string, opts ...ManagementOption) (*ManagementClient, error) {
 	cfg := managementConfig{}
 	for _, o := range opts {
@@ -96,8 +102,11 @@ func NewManagementClient(controlPlaneURL string, opts ...ManagementOption) (*Man
 	if err != nil {
 		return nil, err
 	}
+	if key := os.Getenv(EnvAPIKey); !cfg.tokenSet && key != "" {
+		cfg.token = fixedToken(key)
+	}
 	if cfg.token == nil {
-		return nil, errors.New("locksmith: a person token is required (WithPersonToken or WithPersonTokenFunc)")
+		return nil, errors.New("locksmith: an API key or a person token is required (WithAPIKey, WithPersonToken, WithPersonTokenFunc or " + EnvAPIKey + ")")
 	}
 	tokenFn, org, ua := cfg.token, cfg.org, cfg.userAgent
 	if ua == "" {

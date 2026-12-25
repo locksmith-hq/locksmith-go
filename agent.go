@@ -18,6 +18,7 @@ const (
 	EnvGatewayURL       = "LOCKSMITH_GATEWAY_URL"
 	EnvControlPlaneURL  = "LOCKSMITH_CONTROL_PLANE_URL"
 	EnvEnrollmentSecret = "LOCKSMITH_ENROLLMENT_SECRET"
+	EnvAPIKey           = "LOCKSMITH_API_KEY" // read by NewManagementClient
 )
 
 // Generated gateway types the agent client returns as they are.

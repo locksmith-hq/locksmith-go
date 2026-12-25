@@ -366,7 +366,42 @@ func TestRedaction(t *testing.T) {
 	}
 }
 
+func TestManagementClientReadsTheAPIKeyFromTheEnvironment(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer srv.Close()
+	t.Setenv(locksmith.EnvAPIKey, "lsuk_from-env")
+	for want, opts := range map[string][]locksmith.ManagementOption{
+		"Bearer lsuk_from-env": nil,
+		"Bearer lssk_given":    {locksmith.WithAPIKey("lssk_given")},
+		"Bearer person":        {locksmith.WithPersonToken("person")},
+	} {
+		mc, err := locksmith.NewManagementClient(srv.URL, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mc.ListAgentsWithResponse(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("sent %q, want %q", got, want)
+		}
+		if s := fmt.Sprintf("%v %+v %#v", mc, mc, mc); strings.Contains(s, "lsuk_") || strings.Contains(s, "lssk_") {
+			t.Error("the client prints the key")
+		}
+	}
+	// An empty token given on purpose is a mistake, not a reason to sign in as someone else.
+	if _, err := locksmith.NewManagementClient(srv.URL, locksmith.WithPersonToken("")); err == nil {
+		t.Error("an empty token fell back to the environment")
+	}
+}
+
 func TestManagementClientNeedsToken(t *testing.T) {
+	t.Setenv(locksmith.EnvAPIKey, "")
 	for _, opts := range [][]locksmith.ManagementOption{nil, {locksmith.WithPersonToken("")}, {locksmith.WithPersonTokenFunc(nil)}} {
 		if _, err := locksmith.NewManagementClient("http://x", opts...); err == nil {
 			t.Fatal("want an error without a token")

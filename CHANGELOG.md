@@ -7,7 +7,10 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 ### Added
 
 - `agent.KMS()`: encrypt, decrypt, re-encrypt, data keys, sign, verify and MACs with a KMS key the agent has a grant on.
-- The management client covers the whole current API (229 operations).
+- The management client covers the whole current API (324 operations).
+- `agent.GCPCredentials`: a short-lived Google Cloud access token for a bound service account.
+- `agent.ApprovalStatus`, `Error.ApprovalID` and `Error.ApprovalURL`: wait for a person to approve a call the gateway held, then make it
+  again.
 - `WithAgentToken` and `WithAgentTokenFunc`, for a token minted elsewhere.
 - `agent.HTTPClient()` and `agent.MCPURL()` for MCP clients: the token goes to the gateway's origin only.
 - The URLs and the enrollment secret can come from the environment.
@@ -31,4 +34,5 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 
 ### Changed
 
+- Needs Go 1.26 or later, the older of the two releases that Go supports.
 - The module path is `github.com/locksmith-hq/locksmith-go`.

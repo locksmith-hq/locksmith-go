@@ -229,11 +229,17 @@ func (c *AgentClient) ListMCPUpstreams(ctx context.Context) ([]string, error) {
 }
 
 func (c *AgentClient) gatewayCall(ctx context.Context, method, path string, body, out any) error {
+	return c.gatewaySend(ctx, call{method: method, path: path, body: body}, out)
+}
+
+// gatewaySend sends req to the gateway with the agent token, and drops a token the gateway refuses.
+func (c *AgentClient) gatewaySend(ctx context.Context, req call, out any) error {
 	token, err := c.tokens.current(ctx)
 	if err != nil {
 		return err
 	}
-	err = c.http.do(ctx, call{method: method, base: c.gateway, path: path, bearer: token, body: body}, out)
+	req.base, req.bearer = c.gateway, token
+	err = c.http.do(ctx, req, out)
 	var refused *Error
 	if errors.As(err, &refused) && refused.Status == http.StatusUnauthorized {
 		c.tokens.refused(token)

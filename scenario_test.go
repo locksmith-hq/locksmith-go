@@ -1,14 +1,9 @@
 package locksmith_test
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,165 +13,6 @@ import (
 	locksmith "github.com/locksmith-hq/locksmith-go"
 	"github.com/locksmith-hq/locksmith-go/management"
 )
-
-const fixturesDir = "fixtures"
-
-// canary holds the values from fixtures/canary.json. The tests feed them to the SDK as inputs
-// (enrollment secret, OIDC token, person token) and the mock server returns the others.
-type canary struct {
-	Values map[string]string `json:"values"`
-}
-
-func loadCanary(t *testing.T) canary {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join(fixturesDir, "canary.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var c canary
-	if err := json.Unmarshal(data, &c); err != nil {
-		t.Fatal(err)
-	}
-	for _, k := range []string{"enrollment_secret", "agent_token", "agent_token_2", "person_token", "oidc_token", "aws_secret", "aws_session", "kms_plaintext", "kms_data_key"} {
-		if c.Values[k] == "" {
-			t.Fatalf("canary.json has no %s", k)
-		}
-	}
-	return c
-}
-
-// mock is one running fixtures/mock_server.py.
-type mock struct {
-	URL string
-	cmd *exec.Cmd
-}
-
-func startMock(t *testing.T, scenario string) *mock {
-	t.Helper()
-	cmd := exec.Command("python3", filepath.Join(fixturesDir, "mock_server.py"), scenario)
-	cmd.Stderr = os.Stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start mock server: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	lines := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		if sc.Scan() {
-			lines <- sc.Text()
-		}
-		close(lines)
-	}()
-	select {
-	case line, ok := <-lines:
-		var port int
-		if !ok || func() bool { _, err := fmt.Sscanf(line, "PORT %d", &port); return err != nil }() {
-			t.Fatalf("mock server printed %q, want PORT <n>", line)
-		}
-		return &mock{URL: fmt.Sprintf("http://127.0.0.1:%d", port), cmd: cmd}
-	case <-time.After(10 * time.Second):
-		t.Fatal("mock server did not print its port")
-	}
-	return nil
-}
-
-func (m *mock) verify(t *testing.T) {
-	t.Helper()
-	resp, err := http.Get(m.URL + "/__mock/verify")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var v struct {
-		OK        bool     `json:"ok"`
-		Errors    []string `json:"errors"`
-		Remaining int      `json:"remaining"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-		t.Fatal(err)
-	}
-	if !v.OK {
-		t.Fatalf("mock server verify failed: %v (remaining %d)", v.Errors, v.Remaining)
-	}
-}
-
-// env is what a scenario flow gets: the mock's URL, the canary inputs, and a sink for every text
-// the SDK produced (errors, string and debug forms, JSON) for the leak check.
-type env struct {
-	t      *testing.T
-	ctx    context.Context
-	url    string
-	canary canary
-	texts  []string
-}
-
-// see records every printable form of v.
-func (e *env) see(vs ...any) {
-	for _, v := range vs {
-		if v == nil {
-			continue
-		}
-		if err, ok := v.(error); ok {
-			e.texts = append(e.texts, err.Error(), fmt.Sprintf("%v|%+v|%#v|%s", err, err, err, err))
-			var lerr *locksmith.Error
-			if errors.As(err, &lerr) {
-				e.texts = append(e.texts, fmt.Sprintf("%#v", *lerr))
-			}
-			continue
-		}
-		e.texts = append(e.texts, fmt.Sprintf("%v|%+v|%#v|%s", v, v, v, v))
-		if data, err := json.Marshal(v); err == nil {
-			e.texts = append(e.texts, string(data))
-		} else {
-			e.texts = append(e.texts, err.Error())
-		}
-	}
-}
-
-func (e *env) agent(opts ...locksmith.AgentOption) *locksmith.AgentClient {
-	e.t.Helper()
-	all := append([]locksmith.AgentOption{
-		locksmith.WithControlPlaneURL(e.url),
-		locksmith.WithGatewayURL(e.url),
-	}, opts...)
-	c, err := locksmith.NewAgentClient(all...)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	e.see(c)
-	return c
-}
-
-func (e *env) enrolledAgent() *locksmith.AgentClient {
-	return e.agent(locksmith.WithEnrollmentSecret(e.canary.Values["enrollment_secret"]))
-}
-
-func (e *env) management(opts ...locksmith.ManagementOption) *locksmith.ManagementClient {
-	e.t.Helper()
-	all := append([]locksmith.ManagementOption{locksmith.WithPersonToken(e.canary.Values["person_token"])}, opts...)
-	c, err := locksmith.NewManagementClient(e.url, all...)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	e.see(c)
-	return c
-}
-
-func mustErr(t *testing.T, err error) *locksmith.Error {
-	t.Helper()
-	var lerr *locksmith.Error
-	if !errors.As(err, &lerr) {
-		t.Fatalf("want *locksmith.Error, got %T: %v", err, err)
-	}
-	return lerr
-}
 
 // flows maps each scenario's name to what the SDK does in it. Every file in fixtures/scenarios must
 // have one.
@@ -247,6 +83,45 @@ var flows = map[string]func(e *env){
 			e.t.Fatalf("credential_process JSON is wrong (err %v)", err)
 		}
 		// raw is meant to hold the secret, so it is not passed to e.see.
+	},
+	"gcp-credentials": func(e *env) {
+		secret := mustUUID(e.t, "0190d8a4-0000-7000-8000-000000000001")
+		creds, err := e.enrolledAgent().GCPCredentials(e.ctx, locksmith.GCPCredentialsRequest{SecretID: &secret, DurationSecs: 900})
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		e.see(creds, *creds)
+		if creds.ServiceAccount != "deploy@example-project.iam.gserviceaccount.com" ||
+			creds.AccessToken() != e.canary.Values["gcp_token"] ||
+			!creds.ExpiresAt.Equal(time.Date(2099, 1, 1, 0, 15, 0, 0, time.UTC)) {
+			e.t.Fatalf("credentials = %v", creds)
+		}
+	},
+	"approval-required": func(e *env) {
+		c := e.enrolledAgent()
+		relay := locksmith.RelayRequest{
+			SecretID: mustUUID(e.t, "0190d8a4-0000-7000-8000-000000000001"),
+			Version:  3,
+			Method:   "GET",
+			URL:      "https://api.openai.com/v1/models",
+		}
+		_, err := c.Relay(e.ctx, relay)
+		e.see(err)
+		lerr := mustErr(e.t, err)
+		if lerr.Slug != "approval_required" || lerr.ApprovalID != "apv_orders" ||
+			lerr.ApprovalURL != "https://locksmith.example.com/approvals/apv_orders" ||
+			lerr.Detail != "A person must approve this call first." {
+			e.t.Fatalf("error = %#v", *lerr)
+		}
+		// More than the gateway's 50 seconds asks for 50.
+		status, err := c.ApprovalStatus(e.ctx, lerr.ApprovalID, time.Minute)
+		if err != nil || status != locksmith.ApprovalApproved {
+			e.t.Fatalf("status = %q, %v", status, err)
+		}
+		resp, err := c.Relay(e.ctx, relay)
+		if err != nil || resp.Status != 200 {
+			e.t.Fatalf("relay after approval = %v, %v", resp, err)
+		}
 	},
 	"enrollment-refused": func(e *env) {
 		c := e.enrolledAgent()

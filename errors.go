@@ -29,6 +29,11 @@ type Error struct {
 	Slug      string
 	RequestID string
 	Reason    string
+	// ApprovalID names the approval a person decides, for "approval_required" and "approval_denied". Ask
+	// AgentClient.ApprovalStatus about it.
+	ApprovalID string
+	// ApprovalURL is the page where a person decides, when the gateway knows it.
+	ApprovalURL string
 
 	// Control-plane problems (RFC 9457).
 	Type  string
@@ -97,15 +102,19 @@ func errorFromResponse(resp *http.Response, held ...string) *Error {
 		Title     string `json:"title"`
 		Detail    string `json:"detail"`
 		Message   string `json:"message"`
+
+		ApprovalID  string `json:"approval_id"`
+		ApprovalURL string `json:"approval_url"`
 	}
 	if json.Unmarshal(data, &body) == nil {
 		e.Slug, e.RequestID, e.Reason = body.Error, body.RequestID, body.Reason
+		e.ApprovalID, e.ApprovalURL = body.ApprovalID, body.ApprovalURL
 		e.Type, e.Title, e.Detail = body.Type, body.Title, body.Detail
 		if e.Slug != "" && e.Detail == "" {
 			e.Detail = body.Message // The gateway's name for its explanation.
 		}
 	}
-	for _, field := range []*string{&e.Slug, &e.RequestID, &e.Reason, &e.Type, &e.Title, &e.Detail} {
+	for _, field := range []*string{&e.Slug, &e.RequestID, &e.Reason, &e.ApprovalID, &e.ApprovalURL, &e.Type, &e.Title, &e.Detail} {
 		for _, secret := range held {
 			if secret != "" {
 				*field = strings.ReplaceAll(*field, secret, Redacted)

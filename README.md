@@ -16,7 +16,7 @@ Every call takes a `context.Context` first. Both clients are safe for concurrent
 go get github.com/locksmith-hq/locksmith-go@main
 ```
 
-Go 1.24 or newer. There is no tagged release yet.
+Go 1.26 or newer. There is no tagged release yet.
 
 ## Management client
 
@@ -77,6 +77,9 @@ resp, err := agent.Relay(ctx, locksmith.RelayRequest{
 creds, err := agent.AWSCredentials(ctx, locksmith.AWSCredentialsRequest{RoleARN: "arn:aws:iam::123456789012:role/deploy"})
 out, _ := creds.CredentialProcessJSON() // for a credential_process helper; fmt and json.Marshal redact it
 
+gcp, err := agent.GCPCredentials(ctx, locksmith.GCPCredentialsRequest{SecretID: &g.SecretId})
+token := gcp.AccessToken() // printing gcp does not show it
+
 // A KMS key the agent has a grant on, without ever holding the key. Bytes in, bytes out.
 order := []byte("order=42")
 sealed, err := agent.KMS().Encrypt(ctx, "kms_orders", []byte("4111..."), order)
@@ -96,16 +99,19 @@ not cancel it for the others. A 401 from the gateway fails that call and drops t
 exchanges again.
 
 A gateway refusal is a `*locksmith.Error` with `Status`, `Slug` (such as `no_grant`), `RequestID`, `Detail`
-when the gateway explains it and, for `bad_request`, `Reason`. KMS also has `ReEncrypt`, `GenerateDataKey`, `Sign`, `Verify`, `GenerateMAC` and
+when the gateway explains it and, for `bad_request`, `Reason`. When a person must approve the call first, `Slug` is
+`approval_required`, and `ApprovalID` and `ApprovalURL` say which approval and where to give it:
+`agent.ApprovalStatus(ctx, id, 50*time.Second)` waits up to 50 seconds for the decision, and once it is `approved` the
+same call goes through. KMS also has `ReEncrypt`, `GenerateDataKey`, `Sign`, `Verify`, `GenerateMAC` and
 `VerifyMAC`; a signature or MAC that does not match is `false`, not an error. Neither client retries a call or
 follows a redirect, and both time out after 30 seconds unless you pass your own HTTP client.
 
 ## Secrets
 
-The enrollment secret, OIDC token, agent token, person token and AWS secret key and session token never appear
+The enrollment secret, OIDC token, agent token, person token and AWS secret key and session token and Google Cloud token never appear
 in an error, or in the `%v`, `%+v`, `%#v`, `%s` or `encoding/json` form of a client or a returned value:
 
-- The clients and `locksmith.AWSCredentials` keep credentials in unexported fields and implement `String`,
+- The clients, `locksmith.AWSCredentials` and `locksmith.GCPCredentials` keep credentials in unexported fields and implement `String`,
   `GoString` and `MarshalJSON`. Read AWS secrets with `SecretAccessKey()`, `SessionToken()` or
   `CredentialProcessJSON()`.
 - Generated types with a field listed in `spec/sensitive.json` get `String` and `GoString` that hide it, generated
@@ -123,12 +129,17 @@ make check-generated   # CI: committed code matches a fresh generation
 ```
 
 `go generate` runs `internal/tools/gen`, a small program in its own module (`internal/tools/go.mod`) that pins
-oapi-codegen **v2.7.2**. oapi-codegen reads OpenAPI 3.0 only, so `gen` first lowers each 3.1 document in memory
+oapi-codegen **v2.9.0**. oapi-codegen reads OpenAPI 3.0 only, so `gen` first lowers each 3.1 document in memory
 (`internal/tools/gen/downlevel.go`): `type: [X, "null"]` becomes `type: X, nullable: true`; `oneOf: [S, null]`
 becomes `S` (or `allOf: [S]`) with `nullable: true`; `const` becomes a one-value `enum`; `propertyNames`,
 `contentEncoding` and 3.1 `examples` are dropped; and an inline object identical to a named schema becomes a
-`$ref` to it, so `PagedAgent.Items` is `[]Agent`. `spec/` and `fixtures/`
-are shared by the Locksmith SDKs in every language and synced into this repository.
+`$ref` to it, so `PagedAgent.Items` is `[]Agent`. An optional field that may be null is left out of a request when it is
+not set.
+
+The API descriptions in `spec/` come from the `locksmith` repository. `python3 spec/sync.py --ref <commit>` updates them
+to one of its commits, then run `make generate`; CI fails when they differ from the commit in `spec/SOURCE`. The
+scenarios in `fixtures/` are this repository's own copy of the ones every Locksmith SDK runs, so make a change to them
+in the other SDKs too. CI also fails on a file over 1,000 lines that is not generated (`scripts/check-file-length.sh`).
 
 ## Test
 

@@ -9,3 +9,7 @@ regexes = ['''CANARY-''', '''Q0FOQVJZL'''] # the second is the first in base64
 [[allowlists]]
 description = "SHA-256 hashes of the shared files, in commits from before each SDK kept its own copy"
 paths = ['''^spec/SHARED\.json$''']
+
+[[allowlists]]
+description = "The id of a secret (not its value) that the API description gives as an example"
+regexes = ['''^sec_4Hq2Lm8Xw1Zt9B$''']

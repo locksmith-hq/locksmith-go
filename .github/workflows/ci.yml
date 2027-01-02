@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        go: ["1.24", "stable"]
+        go: ["1.26", "stable"]
         # macOS only after a merge, weekly and by hand: GitHub has few macOS runners, and a pull request that waits too long
         # for one gets its job cancelled, so `ci` fails with no test having run.
         include: >-
@@ -61,8 +61,11 @@ jobs:
           cache-dependency-path: |
             go.sum
             internal/tools/go.sum
-      - name: The shared spec and scenarios are the synced ones
+      - name: The API description is the one of the commit in spec/SOURCE
+        run: python3 spec/sync.py --check
+      - name: The test scenarios match the API description
         run: python3 fixtures/validate.py
+      - run: scripts/check-file-length.sh
       - run: test -z "$(gofmt -l .)"
       - run: go mod tidy -diff
       - run: cd internal/tools && go mod tidy -diff

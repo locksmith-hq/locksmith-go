@@ -13,7 +13,8 @@ func TestDownlevel(t *testing.T) {
 	  "paths": {},
 	  "components": {"schemas": {
 	    "Thing": {"type": "object", "properties": {"id": {"type": "string"}}},
-	    "Page": {"type": "object", "properties": {
+	    "Page": {"type": "object", "required": ["prev"], "properties": {
+	      "prev": {"type": ["string", "null"]},
 	      "items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}},
 	      "next": {"type": ["string", "null"]},
 	      "const": {"const": 1, "type": "integer"},
@@ -30,10 +31,12 @@ func TestDownlevel(t *testing.T) {
 	props := doc["components"].(map[string]any)["schemas"].(map[string]any)["Page"].(map[string]any)["properties"].(map[string]any)
 	want := map[string]any{
 		"items": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/Thing"}},
-		"next":  map[string]any{"type": "string", "nullable": true},
+		"next":  map[string]any{"type": "string", "nullable": true, "x-omitempty": true},
+		// A property that must be there is sent, as null too.
+		"prev": map[string]any{"type": "string", "nullable": true},
 		// A property named "const" is a property, not the keyword; its own schema's const is lowered.
 		"const": map[string]any{"enum": []any{float64(1)}, "type": "integer"},
-		"owner": map[string]any{"allOf": []any{map[string]any{"$ref": "#/components/schemas/Thing"}}, "nullable": true, "description": "who"},
+		"owner": map[string]any{"allOf": []any{map[string]any{"$ref": "#/components/schemas/Thing"}}, "nullable": true, "x-omitempty": true, "description": "who"},
 		"tags":  map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 	}
 	if !reflect.DeepEqual(props, want) {

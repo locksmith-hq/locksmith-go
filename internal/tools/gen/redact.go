@@ -48,6 +48,7 @@ func redactions(code []byte, pkg, header string, sensitive []string, sent map[st
 	if err != nil {
 		return nil, err
 	}
+	structs := structTypes(file)
 	hasMarshal := map[string]bool{}
 	for _, d := range file.Decls {
 		if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv != nil && fn.Name.Name == "MarshalJSON" {
@@ -75,8 +76,10 @@ func redactions(code []byte, pkg, header string, sensitive []string, sent map[st
 				if len(f.Names) != 1 {
 					continue
 				}
-				fields[f.Names[0].Name] = typeString(f.Type)
-				if f.Tag == nil {
+				typ := typeString(f.Type)
+				fields[f.Names[0].Name] = typ
+				// An object is not a credential: its own fields are looked at where its type is declared.
+				if f.Tag == nil || structs[strings.TrimPrefix(typ, "*")] {
 					continue
 				}
 				tag, err := strconv.Unquote(f.Tag.Value)
@@ -111,9 +114,7 @@ func redactions(code []byte, pkg, header string, sensitive []string, sent map[st
 					fmt.Fprintf(&body, "\tp.%s = redact.Redacted\n", h)
 				case "*string":
 					fmt.Fprintf(&body, "\tif p.%s != nil {\n\t\thide := redact.Redacted\n\t\tp.%s = &hide\n\t}\n", h, h)
-				case "[]byte":
-					fmt.Fprintf(&body, "\tp.%s = nil\n", h)
-				case "*[]byte":
+				case "[]byte", "*[]byte":
 					fmt.Fprintf(&body, "\tp.%s = nil\n", h)
 				default:
 					// References to secrets, not values. They stay in the JSON.
@@ -134,6 +135,18 @@ func redactions(code []byte, pkg, header string, sensitive []string, sent map[st
 		imports = "import (\n\t\"encoding/json\"\n\n\t\"github.com/locksmith-hq/locksmith-go/internal/redact\"\n)\n"
 	}
 	return format.Source([]byte(header + "\n\npackage " + pkg + "\n\n" + imports + out.String()))
+}
+
+// structTypes returns the names of the struct types that file declares.
+func structTypes(file *ast.File) map[string]bool {
+	names := map[string]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if ts, ok := n.(*ast.TypeSpec); ok {
+			_, names[ts.Name.Name] = ts.Type.(*ast.StructType)
+		}
+		return true
+	})
+	return names
 }
 
 func quoted(names []string) string {

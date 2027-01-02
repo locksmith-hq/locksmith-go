@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -16,6 +17,7 @@ import (
 //   - `const: v` becomes `enum: [v]`.
 //   - `propertyNames`, `contentEncoding`, `contentMediaType`, `examples` and `$schema` are dropped
 //     (3.0 has no equivalent and they do not change the generated Go types).
+//   - An optional nullable property gets `x-omitempty`, so one left unset is not sent as null.
 //   - An inline object schema that is identical to a named component schema is replaced by a `$ref`
 //     to it, so `Paged_Agent.items` is `[]Agent` rather than an anonymous struct.
 //
@@ -153,78 +155,103 @@ func lower(v any, propsMap bool) {
 			delete(t, "const")
 			t["enum"] = []any{c}
 		}
-		if types, ok := t["type"].([]any); ok {
-			var rest []any
-			nullable := false
-			for _, ty := range types {
-				if ty == "null" {
-					nullable = true
-				} else {
-					rest = append(rest, ty)
-				}
-			}
-			switch len(rest) {
-			case 0:
-				delete(t, "type")
-			case 1:
-				t["type"] = rest[0]
-			default:
-				delete(t, "type")
-				var branches []any
-				for _, ty := range rest {
-					branches = append(branches, map[string]any{"type": ty})
-				}
-				t["anyOf"] = branches
-			}
-			if nullable {
-				t["nullable"] = true
-			}
-		}
-		for _, key := range []string{"oneOf", "anyOf"} {
-			branches, ok := t[key].([]any)
-			if !ok {
-				continue
-			}
-			var rest []any
-			nullable := false
-			for _, b := range branches {
-				if bm, ok := b.(map[string]any); ok && len(bm) == 1 && bm["type"] == "null" {
-					nullable = true
-					continue
-				}
-				rest = append(rest, b)
-			}
-			if !nullable {
-				continue
-			}
-			t["nullable"] = true
-			if len(rest) != 1 {
-				t[key] = rest
-				continue
-			}
-			delete(t, key)
-			only, _ := rest[0].(map[string]any)
-			if ref, isRef := only["$ref"]; isRef {
-				if d, ok := only["description"]; ok {
-					if _, has := t["description"]; !has {
-						t["description"] = d
-					}
-				}
-				t["allOf"] = []any{map[string]any{"$ref": ref}}
-			} else {
-				for k, v := range only {
-					if _, has := t[k]; !has {
-						t[k] = v
-					}
-				}
-			}
-		}
+		lowerTypeList(t)
+		lowerUnions(t)
 		for k, child := range t {
 			lower(child, k == "properties" || k == "schemas" || k == "paths" || k == "responses" || k == "parameters" || k == "requestBodies" || k == "securitySchemes" || k == "headers" || k == "content")
 		}
+		omitUnsetNullables(t)
 	case []any:
 		for _, child := range t {
 			lower(child, false)
+		}
+	}
+}
+
+// lowerTypeList turns `type: [X, "null"]` into `type: X, nullable: true`, and several types into an `anyOf`.
+func lowerTypeList(t map[string]any) {
+	types, ok := t["type"].([]any)
+	if !ok {
+		return
+	}
+	var rest []any
+	nullable := false
+	for _, ty := range types {
+		if ty == "null" {
+			nullable = true
+		} else {
+			rest = append(rest, ty)
+		}
+	}
+	switch len(rest) {
+	case 0:
+		delete(t, "type")
+	case 1:
+		t["type"] = rest[0]
+	default:
+		delete(t, "type")
+		var branches []any
+		for _, ty := range rest {
+			branches = append(branches, map[string]any{"type": ty})
+		}
+		t["anyOf"] = branches
+	}
+	if nullable {
+		t["nullable"] = true
+	}
+}
+
+// lowerUnions takes the null branch out of a `oneOf` or `anyOf`, and merges a branch left alone into the schema.
+func lowerUnions(t map[string]any) {
+	for _, key := range []string{"oneOf", "anyOf"} {
+		branches, ok := t[key].([]any)
+		if !ok {
+			continue
+		}
+		var rest []any
+		nullable := false
+		for _, b := range branches {
+			if bm, ok := b.(map[string]any); ok && len(bm) == 1 && bm["type"] == "null" {
+				nullable = true
+				continue
+			}
+			rest = append(rest, b)
+		}
+		if !nullable {
+			continue
+		}
+		t["nullable"] = true
+		if len(rest) != 1 {
+			t[key] = rest
+			continue
+		}
+		delete(t, key)
+		only, _ := rest[0].(map[string]any)
+		if ref, isRef := only["$ref"]; isRef {
+			if d, ok := only["description"]; ok {
+				if _, has := t["description"]; !has {
+					t["description"] = d
+				}
+			}
+			t["allOf"] = []any{map[string]any{"$ref": ref}}
+		} else {
+			for k, v := range only {
+				if _, has := t[k]; !has {
+					t[k] = v
+				}
+			}
+		}
+	}
+}
+
+// omitUnsetNullables marks the optional nullable properties of an object, so that a field left unset is left out of a
+// request. oapi-codegen would send it as null, which clears the value in an update.
+func omitUnsetNullables(t map[string]any) {
+	props, _ := t["properties"].(map[string]any)
+	required, _ := t["required"].([]any)
+	for name, v := range props {
+		if p, ok := v.(map[string]any); ok && p["nullable"] == true && !slices.Contains(required, any(name)) {
+			p["x-omitempty"] = true
 		}
 	}
 }

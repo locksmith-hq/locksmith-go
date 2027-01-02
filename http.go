@@ -54,11 +54,13 @@ type jsonClient struct {
 }
 
 // call is one JSON request. bearer is empty for the token exchanges, which send no Authorization
-// header. held is a credential in the body, kept out of any error.
+// header. held is a credential in the body, kept out of any error. wait is how long the server may hold the
+// answer back, added to the client's time limit.
 type call struct {
 	method, base, path string
 	bearer, held       string
 	body               any
+	wait               time.Duration
 }
 
 // do sends the request and decodes a 2xx answer into out. Errors name the method and path only.
@@ -83,7 +85,13 @@ func (j *jsonClient) do(ctx context.Context, c call, out any) error {
 	if c.bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+c.bearer)
 	}
-	resp, err := j.hc.Do(req)
+	hc := j.hc
+	if c.wait > 0 && hc.Timeout > 0 {
+		longer := *hc
+		longer.Timeout += c.wait
+		hc = &longer
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return transportError(req, err)
 	}
